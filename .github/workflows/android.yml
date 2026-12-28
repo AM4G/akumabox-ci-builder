@@ -1,0 +1,329 @@
+name: Encrypted Android CI & Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: "Source commit SHA label for release notes"
+        required: false
+        default: "92ac6ee"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci-and-release:
+    name: Decrypt, Test, Lint, Build, VirusTotal & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Checkout encrypted builder repository
+        uses: actions/checkout@v4
+
+      - name: Verify & decrypt encrypted source archive
+        env:
+          REPO_ENC_KEY: ${{ secrets.REPO_ENC_KEY }}
+        run: |
+          set -e
+          if [ -z "$REPO_ENC_KEY" ]; then
+            echo "❌ REPO_ENC_KEY secret is missing!"
+            exit 1
+          fi
+          sha256sum -c source.sha256
+          umask 077
+          KEY_FILE="/tmp/.akm_enc_key"
+          trap 'rm -f "$KEY_FILE" /tmp/.akm_src.tar.gz' EXIT
+          printf '%s' "$REPO_ENC_KEY" > "$KEY_FILE"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in source.tar.gz.enc \
+            -out /tmp/.akm_src.tar.gz \
+            -pass "file:${KEY_FILE}"
+          rm -rf work
+          mkdir -p work
+          tar -xzf /tmp/.akm_src.tar.gz -C work
+          rm -f "$KEY_FILE" /tmp/.akm_src.tar.gz
+          echo "✅ Source archive decrypted cleanly."
+
+      - name: Resolve version metadata
+        id: meta
+        env:
+          INPUT_SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -e
+          VERSION_NAME=$(python3 -c "import re; s=open('work/app/build.gradle.kts').read(); m=re.search(r'versionName\s*=?\s*\"([^\"]+)\"', s); print(m.group(1) if m else '')")
+          VERSION_CODE=$(python3 -c "import re; s=open('work/app/build.gradle.kts').read(); m=re.search(r'versionCode\s*=?\s*(\d+)', s); print(m.group(1) if m else '')")
+          if [ -z "$VERSION_NAME" ] || [ -z "$VERSION_CODE" ]; then
+            echo "❌ Failed to resolve versionName/versionCode from work/app/build.gradle.kts"
+            exit 1
+          fi
+          CODE_SHA="${INPUT_SOURCE_COMMIT:-92ac6ee}"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "code_sha=${CODE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved v${VERSION_NAME} (code ${VERSION_CODE}) @ ${CODE_SHA}"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Android NDK 26.1.10909125
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/26.1.10909125
+          key: android-ndk-26.1.10909125-${{ runner.os }}
+
+      - name: Set up Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-cleanup: on-success
+          build-root-directory: work
+
+      - name: Configure build environment
+        env:
+          SECRET_GOOGLE_WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
+        run: |
+          chmod +x work/gradlew
+          if [ -n "$SECRET_GOOGLE_WEB_CLIENT_ID" ]; then
+            echo "GOOGLE_WEB_CLIENT_ID=$SECRET_GOOGLE_WEB_CLIENT_ID" >> "$GITHUB_ENV"
+          else
+            echo "❌ GOOGLE_WEB_CLIENT_ID secret is missing!"
+            exit 1
+          fi
+
+      - name: Run Unit Tests & Release Lint
+        timeout-minutes: 15
+        working-directory: work
+        run: |
+          set -e
+          ./gradlew :app:testDebugUnitTest --max-workers=2 --build-cache --stacktrace
+          ./gradlew :app:lintRelease --max-workers=2 --build-cache --stacktrace
+
+      - name: Build & Sign Release APKs (Standard Edition)
+        timeout-minutes: 15
+        working-directory: work
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "❌ One or more signing secrets are missing! Release build cannot be signed."
+            exit 1
+          fi
+
+          echo "🔑 Decoding release keystore..."
+          mkdir -p keystore
+          echo "$KEYSTORE_BASE64" | base64 -d > keystore/akumabox-release.jks
+          printf 'storeFile=keystore/akumabox-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
+          trap 'rm -rf keystore keystore.properties' EXIT
+
+          ./gradlew :app:assembleRelease --max-workers=2 --build-cache --stacktrace
+
+          if [ ! -f app/build/outputs/mapping/release/mapping.txt ]; then
+            echo "❌ R8 mapping.txt was not generated! Check isMinifyEnabled/R8 config."
+            exit 1
+          fi
+          ls -lh app/build/outputs/mapping/release/mapping.txt
+
+          if ls app/build/outputs/apk/release/*-unsigned.apk >/dev/null 2>&1; then
+            echo "❌ Unsigned APK detected in release output!"
+            ls -la app/build/outputs/apk/release/
+            exit 1
+          fi
+
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          echo "=== Release APK Inventory & Signing Verification ==="
+          for apk in app/build/outputs/apk/release/*.apk; do
+            SIZE_BYTES=$(stat -c%s "$apk")
+            SHA256=$(sha256sum "$apk" | cut -d' ' -f1)
+            echo "APK: $(basename "$apk") | SIZE: ${SIZE_BYTES} bytes | SHA256: ${SHA256}"
+            if [ -n "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --verbose "$apk"
+            fi
+          done
+
+      - name: Upload Signed APK (arm64-v8a)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: akumabox-standard-arm64-v8a-release
+          path: work/app/build/outputs/apk/release/*arm64-v8a*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload Signed APK (armeabi-v7a)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: akumabox-standard-armeabi-v7a-release
+          path: work/app/build/outputs/apk/release/*armeabi-v7a*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload Signed APK (universal)
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: akumabox-standard-universal-release
+          path: work/app/build/outputs/apk/release/*universal*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload Private R8 Mapping Artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: akumabox-standard-release-mapping
+          path: work/app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload All Release APKs to VirusTotal
+        timeout-minutes: 8
+        env:
+          VT_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: |
+          set -e
+          if [ -z "$VT_API_KEY" ]; then
+            echo "⚠️ VIRUSTOTAL_API_KEY secret is empty; skipping VirusTotal upload."
+            exit 0
+          fi
+
+          {
+            echo "### VirusTotal Scan"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for VT_APK in work/app/build/outputs/apk/release/*.apk; do
+            [ -f "$VT_APK" ] || continue
+            VT_NAME=$(basename "$VT_APK")
+            VT_SHA=$(sha256sum "$VT_APK" | cut -d' ' -f1)
+            VT_SIZE=$(stat -c%s "$VT_APK")
+            echo "Uploading ${VT_NAME} (${VT_SIZE} bytes, sha256=${VT_SHA}) to VirusTotal..."
+            (
+              set +e
+              if [ "$VT_SIZE" -gt 33554432 ]; then
+                UPLOAD_URL=$(curl -fsS -H "x-apikey: $VT_API_KEY" https://www.virustotal.com/api/v3/files/upload_url | python3 -c "import sys,json; print(json.load(sys.stdin)['data'])")
+              else
+                UPLOAD_URL="https://www.virustotal.com/api/v3/files"
+              fi
+              if [ -n "$UPLOAD_URL" ]; then
+                RESP=$(curl -fsS --max-time 240 -X POST "$UPLOAD_URL" -H "x-apikey: $VT_API_KEY" -F "file=@$VT_APK")
+                ANALYSIS_ID=$(printf '%s' "$RESP" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('data',{}).get('id',''))" 2>/dev/null || true)
+                echo "VirusTotal analysis ID (${VT_NAME}): ${ANALYSIS_ID}"
+              else
+                echo "⚠️ Failed to obtain VirusTotal upload URL for ${VT_NAME}."
+              fi
+            ) || echo "⚠️ VirusTotal upload failed for ${VT_NAME} (non-fatal)."
+
+            echo "- **${VT_NAME}**: https://www.virustotal.com/gui/file/${VT_SHA}" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Prepare Release Assets & Notes
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          CODE_SHA: ${{ steps.meta.outputs.code_sha }}
+        run: |
+          set -e
+          TAG_NAME="v${VERSION_NAME}"
+          RELEASE_NAME="AkumaBox Standard v${VERSION_NAME} (${VERSION_CODE})"
+
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          ARM64_SRC=$(ls work/app/build/outputs/apk/release/*arm64-v8a*.apk | head -n 1)
+          ARMEABI_SRC=$(ls work/app/build/outputs/apk/release/*armeabi-v7a*.apk | head -n 1)
+          UNIV_SRC=$(ls work/app/build/outputs/apk/release/*universal*.apk | head -n 1)
+
+          ARM64_NAME="akumabox-standard-arm64-v8a-${VERSION_NAME}.apk"
+          ARMEABI_NAME="akumabox-standard-armeabi-v7a-${VERSION_NAME}.apk"
+          UNIV_NAME="akumabox-standard-universal-${VERSION_NAME}.apk"
+
+          cp "$ARM64_SRC" "release-assets/${ARM64_NAME}"
+          cp "$ARMEABI_SRC" "release-assets/${ARMEABI_NAME}"
+          cp "$UNIV_SRC" "release-assets/${UNIV_NAME}"
+
+          ARM64_SIZE=$(stat -c%s "release-assets/${ARM64_NAME}")
+          ARMEABI_SIZE=$(stat -c%s "release-assets/${ARMEABI_NAME}")
+          UNIV_SIZE=$(stat -c%s "release-assets/${UNIV_NAME}")
+
+          ARM64_SHA=$(sha256sum "release-assets/${ARM64_NAME}" | cut -d' ' -f1)
+          ARMEABI_SHA=$(sha256sum "release-assets/${ARMEABI_NAME}" | cut -d' ' -f1)
+          UNIV_SHA=$(sha256sum "release-assets/${UNIV_NAME}" | cut -d' ' -f1)
+
+          {
+            echo "## AkumaBox Standard Edition v${VERSION_NAME} (versionCode ${VERSION_CODE})"
+            echo ""
+            echo "- **Branch:** \`main\` (\`${CODE_SHA:0:7}\`)"
+            echo "- **Signing:** Verified Release APK (v2+v3)"
+            echo "- **VirusTotal (arm64-v8a):** https://www.virustotal.com/gui/file/${ARM64_SHA}"
+            echo ""
+            echo "| Asset | Size (bytes) | SHA-256 |"
+            echo "|---|---|---|"
+            echo "| \`${ARM64_NAME}\` | ${ARM64_SIZE} | \`${ARM64_SHA}\` |"
+            echo "| \`${ARMEABI_NAME}\` | ${ARMEABI_SIZE} | \`${ARMEABI_SHA}\` |"
+            echo "| \`${UNIV_NAME}\` | ${UNIV_SIZE} | \`${UNIV_SHA}\` |"
+            echo ""
+            echo "### VirusTotal Reports"
+            echo "- \`${ARM64_NAME}\`: https://www.virustotal.com/gui/file/${ARM64_SHA}"
+            echo "- \`${ARMEABI_NAME}\`: https://www.virustotal.com/gui/file/${ARMEABI_SHA}"
+            echo "- \`${UNIV_NAME}\`: https://www.virustotal.com/gui/file/${UNIV_SHA}"
+          } > /tmp/release_notes.md
+
+          {
+            echo "TAG_NAME=${TAG_NAME}"
+            echo "RELEASE_NAME=${RELEASE_NAME}"
+          } >> "$GITHUB_ENV"
+
+          cat /tmp/release_notes.md
+          ls -la release-assets/
+
+      - name: Publish Release to Private Repo (AM4G/amir)
+        env:
+          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          TARGET_REPO: "AM4G/amir"
+        run: |
+          set -e
+          if [ -z "$GH_TOKEN" ]; then
+            echo "❌ GH_RELEASE_TOKEN secret is missing! Cannot publish release to ${TARGET_REPO}."
+            exit 1
+          fi
+          if gh release view "${TAG_NAME}" --repo "${TARGET_REPO}" >/dev/null 2>&1; then
+            echo "Existing release ${TAG_NAME} found in ${TARGET_REPO}; uploading raw APK assets..."
+            gh release upload "${TAG_NAME}" release-assets/*.apk --repo "${TARGET_REPO}" --clobber
+            gh release edit "${TAG_NAME}" --repo "${TARGET_REPO}" \
+              --title "${RELEASE_NAME}" \
+              --notes-file /tmp/release_notes.md \
+              --draft=false \
+              --prerelease=false \
+              --latest=true || echo "⚠️ Non-fatal: metadata edit skipped"
+          else
+            gh release create "${TAG_NAME}" release-assets/*.apk \
+              --repo "${TARGET_REPO}" \
+              --target "main" \
+              --title "${RELEASE_NAME}" \
+              --notes-file /tmp/release_notes.md \
+              --prerelease=false \
+              --latest=true
+          fi
+
+      - name: Cleanup decrypted workspace
+        if: always()
+        run: |
+          rm -rf work release-assets /tmp/.akm_enc_key /tmp/.akm_src.tar.gz /tmp/release_notes.md
