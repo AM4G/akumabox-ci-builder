@@ -8,7 +8,7 @@ on:
       source_commit:
         description: "Source commit SHA label for release notes"
         required: false
-        default: "92ac6ee"
+        default: "cd0da6f"
         type: string
 
 concurrency:
@@ -64,7 +64,7 @@ jobs:
             echo "❌ Failed to resolve versionName/versionCode from work/app/build.gradle.kts"
             exit 1
           fi
-          CODE_SHA="${INPUT_SOURCE_COMMIT:-92ac6ee}"
+          CODE_SHA="${INPUT_SOURCE_COMMIT:-cd0da6f}"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "code_sha=${CODE_SHA}" >> "$GITHUB_OUTPUT"
