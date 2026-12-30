@@ -44,7 +44,8 @@ jobs:
           KEY_FILE="/tmp/.akm_enc_key"
           trap 'rm -f "$KEY_FILE" /tmp/.akm_src.tar.gz' EXIT
           printf '%s' "$REPO_ENC_KEY" > "$KEY_FILE"
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000             -in source.tar.gz.enc -out /tmp/.akm_src.tar.gz -pass "file:${KEY_FILE}"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in source.tar.gz.enc -out /tmp/.akm_src.tar.gz -pass "file:${KEY_FILE}"
           rm -rf work && mkdir -p work
           tar -xzf /tmp/.akm_src.tar.gz -C work
           rm -f "$KEY_FILE" /tmp/.akm_src.tar.gz
@@ -52,7 +53,7 @@ jobs:
       - name: Resolve version metadata
         id: meta
         run: |
-          VERSION_NAME=$(python3 -c "import re; s=open('work/app/build.gradle.kts').read(); print(re.search(r'versionName\s*=\s*"([^"]+)"', s).group(1))")
+          VERSION_NAME=$(python3 -c "import re; s=open('work/app/build.gradle.kts').read(); print(re.search(r'versionName\s*=\s*\"([^\"]+)\"', s).group(1))")
           VERSION_CODE=$(python3 -c "import re; s=open('work/app/build.gradle.kts').read(); print(re.search(r'versionCode\s*=\s*(\d+)', s).group(1))")
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
@@ -108,11 +109,8 @@ jobs:
           set -e
           mkdir -p keystore
           echo "$KEYSTORE_BASE64" | base64 -d > keystore/akumabox-release.jks
-          printf 'storeFile=keystore/akumabox-release.jks
-storePassword=%s
-keyAlias=%s
-keyPassword=%s
-'             "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
+          printf 'storeFile=keystore/akumabox-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$KEYSTORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
           trap 'rm -rf keystore keystore.properties' EXIT
 
           ./gradlew :app:assemble${{ matrix.cap }}Release --max-workers=2 --build-cache --stacktrace
@@ -182,9 +180,9 @@ keyPassword=%s
           {
             echo "## AkumaBox Unified Release ${TAG_NAME}"
             echo ""
-            echo "- **Source commit:** \`${INPUT_COMMIT:-8c1d889}\`"
-            echo "- **Editions:** Standard (with Android TV) • Myket (SFW) • Cafe Bazaar (SFW + Poolakey)"
-            echo "- **Signing & Permission Isolation:** Verified (\`apksigner\` + \`aapt\`)"
+            echo "- **Source commit:** ${INPUT_COMMIT:-8c1d889}"
+            echo "- **Editions:** Standard (with Android TV) | Myket (SFW) | Cafe Bazaar (SFW + Poolakey)"
+            echo "- **Signing & Permission Isolation:** Verified (apksigner + aapt)"
             echo ""
             echo "| Edition | Asset | Size (bytes) | SHA-256 | VirusTotal |"
             echo "|---|---|---|---|---|"
@@ -207,7 +205,7 @@ keyPassword=%s
                 curl -fsS --max-time 240 -X POST "$UP_URL" -H "x-apikey: $VT_API_KEY" -F "file=@$apk" >/dev/null
               ) || true
             fi
-            echo "| ${EDITION} | \`${NAME}\` | ${SIZE} | \`${SHA}\` | [Report](${VT_URL}) |" >> /tmp/release_notes.md
+            echo "| ${EDITION} | ${NAME} | ${SIZE} | ${SHA} | [Report](${VT_URL}) |" >> /tmp/release_notes.md
           done
           cat /tmp/release_notes.md
 
