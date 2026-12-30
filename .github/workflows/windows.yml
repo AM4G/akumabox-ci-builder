@@ -124,24 +124,23 @@ jobs:
           ($lines -join "`n") | Set-Content -Path $notesPath -Encoding utf8
           Get-Content $notesPath
 
-      - name: Publish Release to Private AM4G/akumabox-win
+      - name: Publish Release Assets Directly to Main Repo AM4G/amir
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
           VERSION: ${{ steps.build_win.outputs.version }}
-          TARGET_REPO: 'AM4G/akumabox-win'
+          TARGET_REPO: 'AM4G/amir'
+          TARGET_TAG: 'v2.80.81'
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = "v$env:VERSION"
-          $title = "AkumaBox Windows Desktop v$env:VERSION"
+          Copy-Item win-work/release/SHA256SUMS.txt win-work/release/SHA256SUMS-windows.txt -Force
           $notesPath = Join-Path $env:TEMP 'win_release_notes.md'
-          $assets = @(Get-ChildItem -Path win-work/release -File | Where-Object { $_.Extension -eq '.exe' -or $_.Name -eq 'SHA256SUMS.txt' } | ForEach-Object { $_.FullName })
-          gh release view $tag --repo $env:TARGET_REPO > $null 2>&1
+          $assets = @(Get-ChildItem -Path win-work/release -File | Where-Object { $_.Extension -eq '.exe' -or $_.Name -eq 'SHA256SUMS-windows.txt' } | ForEach-Object { $_.FullName })
+          gh release view $env:TARGET_TAG --repo $env:TARGET_REPO > $null 2>&1
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag @assets --repo $env:TARGET_REPO --clobber
-            gh release edit $tag --repo $env:TARGET_REPO --title $title --notes-file $notesPath --latest=true
+            gh release upload $env:TARGET_TAG @assets --repo $env:TARGET_REPO --clobber
           } else {
-            gh release create $tag @assets --repo $env:TARGET_REPO --target main --title $title --notes-file $notesPath --latest=true
+            gh release create $env:TARGET_TAG @assets --repo $env:TARGET_REPO --target main --title "AkumaBox Unified $env:TARGET_TAG (Android + TV + Windows)" --notes-file $notesPath --latest=true
           }
 
       - name: Cleanup decrypted Windows workspace
