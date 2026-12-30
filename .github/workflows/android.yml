@@ -1,4 +1,4 @@
-name: Unified Multi-Flavor CI & Release
+name: Unified 4-Flavor CI & Release (+ Bazaar AAB)
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
       source_commit:
         description: "Source commit SHA label for release notes"
         required: false
-        default: "8c1d889"
+        default: "2f7edad"
         type: string
 
 concurrency:
@@ -30,6 +30,8 @@ jobs:
             cap: Myket
           - flavor: bazaar
             cap: Bazaar
+          - flavor: tv
+            cap: Tv
     steps:
       - name: Checkout encrypted builder repository
         uses: actions/checkout@v4
@@ -115,36 +117,52 @@ jobs:
 
           ./gradlew :app:assemble${{ matrix.cap }}Release --max-workers=2 --build-cache --stacktrace
 
-          OUT_DIR="app/build/outputs/apk/${{ matrix.flavor }}/release"
           STAGE_DIR="../release-stage/${{ matrix.flavor }}"
           mkdir -p "$STAGE_DIR"
+          OUT_DIR="app/build/outputs/apk/${{ matrix.flavor }}/release"
           cp "$OUT_DIR"/*arm64-v8a*.apk "$STAGE_DIR/akumabox-${{ matrix.flavor }}-arm64-v8a-${VERSION_NAME}.apk"
           cp "$OUT_DIR"/*armeabi-v7a*.apk "$STAGE_DIR/akumabox-${{ matrix.flavor }}-armeabi-v7a-${VERSION_NAME}.apk"
           cp "$OUT_DIR"/*universal*.apk "$STAGE_DIR/akumabox-${{ matrix.flavor }}-universal-${VERSION_NAME}.apk"
+
+          # Also build signed Android App Bundle (.aab) for Cafe Bazaar
+          if [ "${{ matrix.flavor }}" = "bazaar" ]; then
+            ./gradlew :app:bundleBazaarRelease --max-workers=2 --build-cache --stacktrace
+            AAB_SRC=$(ls app/build/outputs/bundle/bazaarRelease/*.aab | head -n 1)
+            cp "$AAB_SRC" "$STAGE_DIR/akumabox-bazaar-${VERSION_NAME}.aab"
+            ls -lh "$STAGE_DIR/akumabox-bazaar-${VERSION_NAME}.aab"
+          fi
 
           APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
           AAPT=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name aapt 2>/dev/null | sort -V | tail -n 1)
           for apk in "$STAGE_DIR"/*.apk; do
             "$APKSIGNER" verify --verbose "$apk" >/dev/null
             PERMS=$("$AAPT" dump permissions "$apk" 2>/dev/null || true)
-            echo "=== Permissions check: $(basename "$apk") ==="
+            BADGING=$("$AAPT" dump badging "$apk" 2>/dev/null || true)
+            echo "=== Strict isolation check: $(basename "$apk") ==="
             if [ "${{ matrix.flavor }}" = "standard" ]; then
               ! echo "$PERMS" | grep -q "ir.mservices.market.BILLING"
               ! echo "$PERMS" | grep -q "PAY_THROUGH_BAZAAR"
+              ! echo "$BADGING" | grep -q "android.software.leanback"
             elif [ "${{ matrix.flavor }}" = "myket" ]; then
               echo "$PERMS" | grep -q "ir.mservices.market.BILLING"
               ! echo "$PERMS" | grep -q "PAY_THROUGH_BAZAAR"
+              ! echo "$BADGING" | grep -q "android.software.leanback"
             elif [ "${{ matrix.flavor }}" = "bazaar" ]; then
               echo "$PERMS" | grep -q "PAY_THROUGH_BAZAAR"
               ! echo "$PERMS" | grep -q "ir.mservices.market.BILLING"
+              ! echo "$BADGING" | grep -q "android.software.leanback"
+            elif [ "${{ matrix.flavor }}" = "tv" ]; then
+              echo "$BADGING" | grep -q "uses-feature: name='android.software.leanback'"
+              ! echo "$PERMS" | grep -q "ir.mservices.market.BILLING"
+              ! echo "$PERMS" | grep -q "PAY_THROUGH_BAZAAR"
             fi
           done
 
-      - name: Upload Signed APKs (${{ matrix.flavor }})
+      - name: Upload Signed Artifacts (${{ matrix.flavor }})
         uses: actions/upload-artifact@v4
         with:
-          name: apks-${{ matrix.flavor }}
-          path: release-stage/${{ matrix.flavor }}/*.apk
+          name: dist-${{ matrix.flavor }}
+          path: release-stage/${{ matrix.flavor }}/*
           compression-level: 0
           retention-days: 14
 
@@ -158,14 +176,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Download all 9 signed APKs
+      - name: Download all 12 APKs + Bazaar AAB
         uses: actions/download-artifact@v4
         with:
-          pattern: apks-*
+          pattern: dist-*
           merge-multiple: true
           path: release-assets
 
-      - name: Scan all APKs on VirusTotal & build release notes
+      - name: Scan APKs on VirusTotal & build release notes
         env:
           VT_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
           INPUT_COMMIT: ${{ inputs.source_commit }}
@@ -175,26 +193,26 @@ jobs:
           VERSION_NAME=$(basename "$FIRST" | sed -E 's/akumabox-standard-arm64-v8a-(.*)\.apk/\1/')
           TAG_NAME="v${VERSION_NAME}"
           echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
-          echo "RELEASE_NAME=AkumaBox Unified v${VERSION_NAME} (Standard + Myket + Cafe Bazaar)" >> "$GITHUB_ENV"
+          echo "RELEASE_NAME=AkumaBox Unified v${VERSION_NAME} (Standard + Myket + Bazaar APK/AAB + TV-Only)" >> "$GITHUB_ENV"
 
           {
             echo "## AkumaBox Unified Release ${TAG_NAME}"
             echo ""
-            echo "- **Source commit:** ${INPUT_COMMIT:-8c1d889}"
-            echo "- **Editions:** Standard (with Android TV) | Myket (SFW) | Cafe Bazaar (SFW + Poolakey)"
-            echo "- **Signing & Permission Isolation:** Verified (apksigner + aapt)"
+            echo "- **Source commit:** ${INPUT_COMMIT:-2f7edad}"
+            echo "- **Editions:** Standard (Mobile/Tablet) | Myket (SFW) | Cafe Bazaar (SFW + Poolakey + AAB) | Android TV (TV-Only)"
+            echo "- **Signing & Isolation:** Verified (apksigner + aapt)"
             echo ""
             echo "| Edition | Asset | Size (bytes) | SHA-256 | VirusTotal |"
             echo "|---|---|---|---|---|"
           } > /tmp/release_notes.md
 
-          for apk in $(ls release-assets/*.apk | sort); do
-            NAME=$(basename "$apk")
-            SIZE=$(stat -c%s "$apk")
-            SHA=$(sha256sum "$apk" | cut -d' ' -f1)
+          for f in $(ls release-assets/* | sort); do
+            NAME=$(basename "$f")
+            SIZE=$(stat -c%s "$f")
+            SHA=$(sha256sum "$f" | cut -d' ' -f1)
             EDITION=$(echo "$NAME" | cut -d'-' -f2)
             VT_URL="https://www.virustotal.com/gui/file/${SHA}"
-            if [ -n "$VT_API_KEY" ]; then
+            if [ -n "$VT_API_KEY" ] && [[ "$NAME" == *.apk ]]; then
               (
                 set +e
                 if [ "$SIZE" -gt 33554432 ]; then
@@ -202,10 +220,12 @@ jobs:
                 else
                   UP_URL="https://www.virustotal.com/api/v3/files"
                 fi
-                curl -fsS --max-time 240 -X POST "$UP_URL" -H "x-apikey: $VT_API_KEY" -F "file=@$apk" >/dev/null
+                curl -fsS --max-time 240 -X POST "$UP_URL" -H "x-apikey: $VT_API_KEY" -F "file=@$f" >/dev/null
               ) || true
+              echo "| ${EDITION} | ${NAME} | ${SIZE} | ${SHA} | [Report](${VT_URL}) |" >> /tmp/release_notes.md
+            else
+              echo "| ${EDITION} | ${NAME} | ${SIZE} | ${SHA} | N/A (AAB) |" >> /tmp/release_notes.md
             fi
-            echo "| ${EDITION} | ${NAME} | ${SIZE} | ${SHA} | [Report](${VT_URL}) |" >> /tmp/release_notes.md
           done
           cat /tmp/release_notes.md
 
@@ -216,8 +236,8 @@ jobs:
         run: |
           set -e
           if gh release view "${TAG_NAME}" --repo "${TARGET_REPO}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" release-assets/*.apk --repo "${TARGET_REPO}" --clobber
+            gh release upload "${TAG_NAME}" release-assets/* --repo "${TARGET_REPO}" --clobber
             gh release edit "${TAG_NAME}" --repo "${TARGET_REPO}" --title "${RELEASE_NAME}" --notes-file /tmp/release_notes.md --latest=true
           else
-            gh release create "${TAG_NAME}" release-assets/*.apk --repo "${TARGET_REPO}" --target "main" --title "${RELEASE_NAME}" --notes-file /tmp/release_notes.md --latest=true
+            gh release create "${TAG_NAME}" release-assets/* --repo "${TARGET_REPO}" --target "main" --title "${RELEASE_NAME}" --notes-file /tmp/release_notes.md --latest=true
           fi
