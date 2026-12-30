@@ -8,7 +8,7 @@ on:
       source_commit:
         description: "Source commit SHA label for release notes"
         required: false
-        default: "4dfc324"
+        default: "9b88f18"
         type: string
 
 concurrency:
@@ -244,7 +244,7 @@ jobs:
           {
             echo "## AkumaBox Unified Release ${TAG_NAME}"
             echo ""
-            echo "- **Source commit:** ${INPUT_COMMIT:-4dfc324}"
+            echo "- **Source commit:** ${INPUT_COMMIT:-9b88f18}"
             echo "- **Packages:** Mobile = \`com.akumabox.app\` | TV = \`com.akumabox.app.tv\`"
             echo "- **Editions (6 total, 20 assets):** Standard Mobile, Myket Mobile (SFW), Bazaar Mobile (SFW + AAB), Standard TV, Myket TV (SFW), Bazaar TV (SFW + AAB)"
             echo "- **Signing & Permission Isolation:** Verified (apksigner + aapt; no REQUEST_INSTALL_PACKAGES; TV has no CAMERA/RECORD_AUDIO)"
