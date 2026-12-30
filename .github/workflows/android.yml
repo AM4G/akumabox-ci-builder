@@ -1,4 +1,4 @@
-name: Unified 4-Flavor CI & Release (+ Bazaar AAB)
+name: Unified 6-Flavor CI & Release (Mobile + TV per Channel)
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
       source_commit:
         description: "Source commit SHA label for release notes"
         required: false
-        default: "9c8642f"
+        default: "ffe653f"
         type: string
 
 concurrency:
@@ -17,21 +17,49 @@ concurrency:
 
 jobs:
   build:
-    name: Build & Verify (${{ matrix.flavor }})
+    name: Build & Verify (${{ matrix.channel }}-${{ matrix.form }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - flavor: standard
-            cap: Standard
-          - flavor: myket
-            cap: Myket
-          - flavor: bazaar
-            cap: Bazaar
-          - flavor: tv
-            cap: Tv
+          - channel: standard
+            form: mobile
+            variant: standardMobile
+            cap: StandardMobile
+            expected_pkg: com.akumabox.app
+            build_aab: false
+          - channel: myket
+            form: mobile
+            variant: myketMobile
+            cap: MyketMobile
+            expected_pkg: com.akumabox.app
+            build_aab: false
+          - channel: bazaar
+            form: mobile
+            variant: bazaarMobile
+            cap: BazaarMobile
+            expected_pkg: com.akumabox.app
+            build_aab: true
+          - channel: standard
+            form: tv
+            variant: standardTv
+            cap: StandardTv
+            expected_pkg: com.akumabox.app.tv
+            build_aab: false
+          - channel: myket
+            form: tv
+            variant: myketTv
+            cap: MyketTv
+            expected_pkg: com.akumabox.app.tv
+            build_aab: false
+          - channel: bazaar
+            form: tv
+            variant: bazaarTv
+            cap: BazaarTv
+            expected_pkg: com.akumabox.app.tv
+            build_aab: true
     steps:
       - name: Checkout encrypted builder repository
         uses: actions/checkout@v4
@@ -59,7 +87,7 @@ jobs:
           VERSION_CODE=$(python3 -c "import re; s=open('work/app/build.gradle.kts').read(); print(re.search(r'versionCode\s*=\s*(\d+)', s).group(1))")
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "Flavor=${{ matrix.flavor }} v${VERSION_NAME} (${VERSION_CODE})"
+          echo "Edition=${{ matrix.channel }}-${{ matrix.form }} (${{ matrix.expected_pkg }}) v${VERSION_NAME} (${VERSION_CODE})"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
@@ -90,7 +118,7 @@ jobs:
           echo "MYKET_IAB_PUBLIC_KEY=$SECRET_MYKET_IAB_PUBLIC_KEY" >> "$GITHUB_ENV"
           echo "BAZAAR_IAB_PUBLIC_KEY=$SECRET_BAZAAR_IAB_PUBLIC_KEY" >> "$GITHUB_ENV"
 
-      - name: Run Unit Tests & Release Lint (${{ matrix.flavor }})
+      - name: Run Unit Tests & Release Lint (${{ matrix.variant }})
         timeout-minutes: 15
         working-directory: work
         run: |
@@ -98,7 +126,7 @@ jobs:
           ./gradlew :app:test${{ matrix.cap }}DebugUnitTest --max-workers=2 --build-cache --stacktrace
           ./gradlew :app:lint${{ matrix.cap }}Release --max-workers=2 --build-cache --stacktrace
 
-      - name: Build, Sign & Verify Isolation (${{ matrix.flavor }})
+      - name: Build, Sign & Verify Isolation (${{ matrix.variant }})
         timeout-minutes: 15
         working-directory: work
         env:
@@ -116,54 +144,72 @@ jobs:
           trap 'rm -rf keystore keystore.properties' EXIT
 
           ./gradlew :app:assemble${{ matrix.cap }}Release --max-workers=2 --build-cache --stacktrace
-
-          STAGE_DIR="../release-stage/${{ matrix.flavor }}"
-          mkdir -p "$STAGE_DIR"
-          OUT_DIR="app/build/outputs/apk/${{ matrix.flavor }}/release"
-          cp "$OUT_DIR"/*arm64-v8a*.apk "$STAGE_DIR/akumabox-${{ matrix.flavor }}-arm64-v8a-${VERSION_NAME}.apk"
-          cp "$OUT_DIR"/*armeabi-v7a*.apk "$STAGE_DIR/akumabox-${{ matrix.flavor }}-armeabi-v7a-${VERSION_NAME}.apk"
-          cp "$OUT_DIR"/*universal*.apk "$STAGE_DIR/akumabox-${{ matrix.flavor }}-universal-${VERSION_NAME}.apk"
-
-          # Also build signed Android App Bundle (.aab) for Cafe Bazaar
-          if [ "${{ matrix.flavor }}" = "bazaar" ]; then
-            ./gradlew :app:bundleBazaarRelease --max-workers=2 --build-cache --stacktrace
-            AAB_SRC=$(ls app/build/outputs/bundle/bazaarRelease/*.aab | head -n 1)
-            cp "$AAB_SRC" "$STAGE_DIR/akumabox-bazaar-${VERSION_NAME}.aab"
-            ls -lh "$STAGE_DIR/akumabox-bazaar-${VERSION_NAME}.aab"
+          if [ "${{ matrix.build_aab }}" = "true" ]; then
+            ./gradlew :app:bundle${{ matrix.cap }}Release --max-workers=2 --build-cache --stacktrace
           fi
 
-          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
-          AAPT=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name aapt 2>/dev/null | sort -V | tail -n 1)
+          TAG="${{ matrix.channel }}-${{ matrix.form }}"
+          STAGE_DIR="../release-stage/${TAG}"
+          mkdir -p "$STAGE_DIR"
+
+          ARM64=$(find app/build/outputs/apk -path "*/release/*" -name "*arm64-v8a*.apk" | head -n 1)
+          ARMV7=$(find app/build/outputs/apk -path "*/release/*" -name "*armeabi-v7a*.apk" | head -n 1)
+          UNIV=$(find app/build/outputs/apk -path "*/release/*" -name "*universal*.apk" | head -n 1)
+          test -n "$ARM64" && test -n "$ARMV7" && test -n "$UNIV"
+          cp "$ARM64" "$STAGE_DIR/akumabox-${TAG}-arm64-v8a-${VERSION_NAME}.apk"
+          cp "$ARMV7" "$STAGE_DIR/akumabox-${TAG}-armeabi-v7a-${VERSION_NAME}.apk"
+          cp "$UNIV"  "$STAGE_DIR/akumabox-${TAG}-universal-${VERSION_NAME}.apk"
+
+          if [ "${{ matrix.build_aab }}" = "true" ]; then
+            AAB=$(find app/build/outputs/bundle -name "*.aab" | head -n 1)
+            test -n "$AAB"
+            cp "$AAB" "$STAGE_DIR/akumabox-${TAG}-${VERSION_NAME}.aab"
+          fi
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          AAPT="$BUILD_TOOLS/aapt"
+
           for apk in "$STAGE_DIR"/*.apk; do
-            "$APKSIGNER" verify --verbose "$apk" >/dev/null
-            PERMS=$("$AAPT" dump permissions "$apk" 2>/dev/null || true)
-            BADGING=$("$AAPT" dump badging "$apk" 2>/dev/null || true)
-            echo "=== Strict isolation check: $(basename "$apk") ==="
+            echo "=== Verifying $(basename "$apk") ==="
+            "$APKSIGNER" verify --print-certs "$apk" | head -n 5
+            PERMS=$("$AAPT" dump permissions "$apk")
+            BADGING=$("$AAPT" dump badging "$apk")
+
+            # Strict packageName check
+            echo "$BADGING" | grep -q "package: name='${{ matrix.expected_pkg }}'"
+
+            # No APK self-install permission in ANY flavor
             ! echo "$PERMS" | grep -q "REQUEST_INSTALL_PACKAGES"
-            if [ "${{ matrix.flavor }}" = "standard" ]; then
+
+            # Strict channel billing isolation
+            if [ "${{ matrix.channel }}" = "standard" ]; then
               ! echo "$PERMS" | grep -q "ir.mservices.market.BILLING"
               ! echo "$PERMS" | grep -q "PAY_THROUGH_BAZAAR"
-              ! echo "$BADGING" | grep -q "android.software.leanback"
-            elif [ "${{ matrix.flavor }}" = "myket" ]; then
+            elif [ "${{ matrix.channel }}" = "myket" ]; then
               echo "$PERMS" | grep -q "ir.mservices.market.BILLING"
               ! echo "$PERMS" | grep -q "PAY_THROUGH_BAZAAR"
-              ! echo "$BADGING" | grep -q "android.software.leanback"
-            elif [ "${{ matrix.flavor }}" = "bazaar" ]; then
+            elif [ "${{ matrix.channel }}" = "bazaar" ]; then
               echo "$PERMS" | grep -q "PAY_THROUGH_BAZAAR"
               ! echo "$PERMS" | grep -q "ir.mservices.market.BILLING"
-              ! echo "$BADGING" | grep -q "android.software.leanback"
-            elif [ "${{ matrix.flavor }}" = "tv" ]; then
+            fi
+
+            # Strict form factor isolation
+            if [ "${{ matrix.form }}" = "tv" ]; then
               echo "$BADGING" | grep -q "uses-feature: name='android.software.leanback'"
-              ! echo "$PERMS" | grep -q "ir.mservices.market.BILLING"
-              ! echo "$PERMS" | grep -q "PAY_THROUGH_BAZAAR"
+              ! echo "$PERMS" | grep -q "android.permission.RECORD_AUDIO"
+              ! echo "$PERMS" | grep -q "android.permission.CAMERA"
+              ! echo "$PERMS" | grep -q "android.permission.MODIFY_AUDIO_SETTINGS"
+            else
+              ! echo "$BADGING" | grep -q "android.software.leanback"
             fi
           done
 
-      - name: Upload Signed Artifacts (${{ matrix.flavor }})
+      - name: Upload Signed Artifacts (${{ matrix.channel }}-${{ matrix.form }})
         uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.flavor }}
-          path: release-stage/${{ matrix.flavor }}/*
+          name: dist-${{ matrix.channel }}-${{ matrix.form }}
+          path: release-stage/${{ matrix.channel }}-${{ matrix.form }}/*
           compression-level: 0
           retention-days: 14
 
@@ -175,33 +221,34 @@ jobs:
     name: VirusTotal & Publish Unified Release (AM4G/amir)
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Download all 12 APKs + Bazaar AAB
+      - name: Download all 18 APKs + 2 Bazaar AABs
         uses: actions/download-artifact@v4
         with:
           pattern: dist-*
           merge-multiple: true
           path: release-assets
 
-      - name: Scan APKs on VirusTotal & build release notes
+      - name: Scan all 18 APKs on VirusTotal & build release notes
         env:
           VT_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
           INPUT_COMMIT: ${{ inputs.source_commit }}
         run: |
           set -e
-          FIRST=$(ls release-assets/akumabox-standard-arm64-v8a-*.apk | head -n 1)
-          VERSION_NAME=$(basename "$FIRST" | sed -E 's/akumabox-standard-arm64-v8a-(.*)\.apk/\1/')
+          FIRST=$(ls release-assets/akumabox-standard-mobile-arm64-v8a-*.apk | head -n 1)
+          VERSION_NAME=$(basename "$FIRST" | sed -E 's/akumabox-standard-mobile-arm64-v8a-(.*)\.apk/\1/')
           TAG_NAME="v${VERSION_NAME}"
           echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
-          echo "RELEASE_NAME=AkumaBox Unified v${VERSION_NAME} (Standard + Myket + Bazaar APK/AAB + TV-Only)" >> "$GITHUB_ENV"
+          echo "RELEASE_NAME=AkumaBox Unified v${VERSION_NAME} (6 Editions: Standard/Myket/Bazaar x Mobile/TV + AAB)" >> "$GITHUB_ENV"
 
           {
             echo "## AkumaBox Unified Release ${TAG_NAME}"
             echo ""
-            echo "- **Source commit:** ${INPUT_COMMIT:-9c8642f}"
-            echo "- **Editions:** Standard (Mobile/Tablet) | Myket (SFW) | Cafe Bazaar (SFW + Poolakey + AAB) | Android TV (TV-Only)"
-            echo "- **Signing & Isolation:** Verified (apksigner + aapt)"
+            echo "- **Source commit:** ${INPUT_COMMIT:-ffe653f}"
+            echo "- **Packages:** Mobile = \`com.akumabox.app\` | TV = \`com.akumabox.app.tv\`"
+            echo "- **Editions (6 total, 20 assets):** Standard Mobile, Myket Mobile (SFW), Bazaar Mobile (SFW + AAB), Standard TV, Myket TV (SFW), Bazaar TV (SFW + AAB)"
+            echo "- **Signing & Permission Isolation:** Verified (apksigner + aapt; no REQUEST_INSTALL_PACKAGES; TV has no CAMERA/RECORD_AUDIO)"
             echo ""
             echo "| Edition | Asset | Size (bytes) | SHA-256 | VirusTotal |"
             echo "|---|---|---|---|---|"
@@ -211,7 +258,7 @@ jobs:
             NAME=$(basename "$f")
             SIZE=$(stat -c%s "$f")
             SHA=$(sha256sum "$f" | cut -d' ' -f1)
-            EDITION=$(echo "$NAME" | cut -d'-' -f2)
+            EDITION=$(echo "$NAME" | cut -d'-' -f2-3)
             VT_URL="https://www.virustotal.com/gui/file/${SHA}"
             if [ -n "$VT_API_KEY" ] && [[ "$NAME" == *.apk ]]; then
               (
