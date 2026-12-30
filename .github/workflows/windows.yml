@@ -85,22 +85,6 @@ jobs:
           }
           $sums | Set-Content -Path release/SHA256SUMS.txt -Encoding ascii
 
-      - name: Optional Azure Trusted Signing
-        shell: pwsh
-        env:
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
-          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
-          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
-        run: |
-          if (-not $env:AZURE_TENANT_ID -or -not $env:AZURE_CLIENT_ID -or -not $env:AZURE_CLIENT_SECRET -or -not $env:AZURE_SIGNING_ENDPOINT -or -not $env:AZURE_SIGNING_ACCOUNT -or -not $env:AZURE_SIGNING_PROFILE) {
-            Write-Host "Azure Trusted Signing secrets not configured yet — continuing with unsigned release build."
-            exit 0
-          }
-          Write-Host "Azure Trusted Signing secrets detected — signing step ready."
-
       - name: Scan EXEs on VirusTotal & Build Release Notes
         shell: pwsh
         env:
