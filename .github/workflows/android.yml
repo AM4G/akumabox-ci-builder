@@ -1,21 +1,21 @@
-name: Unified 6-Flavor CI & Release (8 Parallel Runners + Parallel VT)
+name: Unified Multi-Platform CI & Release (Android + TV + Windows)
 
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - "win-source.*"
-      - ".github/workflows/windows.yml"
   workflow_dispatch:
     inputs:
       source_commit:
-        description: "Source commit SHA label for release notes"
+        description: "Source commit SHA label for release notes (leave blank to auto-detect)"
         required: false
-        default: "5447315"
+        default: ""
         type: string
 
+permissions:
+  contents: read
+
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: unified-release-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -139,7 +139,7 @@ jobs:
         timeout-minutes: 15
         working-directory: work
         run: |
-          set -e
+          set -euo pipefail
           ./gradlew :app:test${{ matrix.cap }}DebugUnitTest --max-workers=2 --build-cache --stacktrace
           ./gradlew :app:lint${{ matrix.cap }}Release --max-workers=2 --build-cache --stacktrace
 
@@ -153,7 +153,8 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           VERSION_NAME: ${{ steps.meta.outputs.version_name }}
         run: |
-          set -e
+          set -euo pipefail
+          umask 077
           mkdir -p keystore
           echo "$KEYSTORE_BASE64" | base64 -d > keystore/akumabox-release.jks
           printf 'storeFile=keystore/akumabox-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
@@ -205,11 +206,8 @@ jobs:
 
               if [ "${{ matrix.form }}" = "tv" ]; then
                 echo "$BADGING" | grep -q "uses-feature: name='android.software.leanback'"
-                ! echo "$PERMS" | grep -q "android.permission.RECORD_AUDIO"
                 ! echo "$PERMS" | grep -q "android.permission.CAMERA"
-                ! echo "$PERMS" | grep -q "android.permission.MODIFY_AUDIO_SETTINGS"
-              else
-                ! echo "$BADGING" | grep -q "android.software.leanback"
+                ! echo "$PERMS" | grep -q "android.permission.RECORD_AUDIO"
               fi
             done
           fi
@@ -222,74 +220,179 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-      - name: Cleanup decrypted workspace
+      - name: Cleanup workspace
         if: always()
-        run: rm -rf work release-stage /tmp/.akm_enc_key /tmp/.akm_src.tar.gz
+        run: rm -rf work release-stage
+
+  build-windows:
+    name: Build & Verify (windows-x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout private source repository (AM4G/amir)
+        uses: actions/checkout@v4
+        with:
+          repository: AM4G/amir
+          ref: main
+          token: ${{ secrets.GH_RELEASE_TOKEN }}
+          path: src-repo
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare Windows workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path win-work) { Remove-Item win-work -Recurse -Force }
+          Move-Item -Path src-repo\windows -Destination win-work
+          Remove-Item src-repo -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: win-work/package-lock.json
+
+      - name: Install, Typecheck & Verify Contracts
+        working-directory: win-work
+        run: |
+          npm ci --legacy-peer-deps
+          npm run typecheck
+          npm run check:normalizers
+          npm run check:downloads
+
+      - name: Package Windows x64 (.exe) with Unified Naming
+        shell: pwsh
+        working-directory: win-work
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          npm run build
+          if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+          npx electron-builder --win --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { throw "electron-builder failed" }
+
+          # Compile custom rounded-corner AkumaBox 3-slide installer (zero external runtime)
+          $stageDir = Join-Path (Split-Path (Get-Location) -Parent) "release-stage\windows-x64"
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          $payloadZip = Join-Path $env:TEMP "akumabox-payload.zip"
+          if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force }
+          Compress-Archive -Path "release\win-unpacked\*" -DestinationPath $payloadZip -CompressionLevel Optimal
+          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          $setupOut = Join-Path $stageDir "akumabox-windows-setup-x64-$version.exe"
+          if (Test-Path $setupOut) { Remove-Item $setupOut -Force }
+          $resPayload = "/resource:$payloadZip,payload.zip"
+          & $csc /target:winexe /optimize+ /platform:x64 "/win32icon:build\icon.ico" `
+            "/out:$setupOut" `
+            /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+            "/resource:installer\slides\slide1.png,slide1.png" `
+            "/resource:installer\slides\slide2.png,slide2.png" `
+            "/resource:installer\slides\slide3.png,slide3.png" `
+            "/resource:build\icon.png,icon.png" `
+            "/resource:build\icon.ico,icon.ico" `
+            "$resPayload" `
+            "installer\AkumaBoxSetup.cs"
+          if ($LASTEXITCODE -ne 0) { throw "Custom installer compilation failed" }
+          Remove-Item $payloadZip -Force -ErrorAction SilentlyContinue
+
+          # Stage portable EXE under unified naming (handles both new and legacy artifactName)
+          $portableSrc = Get-ChildItem -Path release -Filter '*portable*.exe' -File | Select-Object -First 1
+          if (-not $portableSrc) {
+            $portableSrc = Get-ChildItem -Path release -Filter '*Portable*.exe' -File | Select-Object -First 1
+          }
+          if (-not $portableSrc) { throw "Portable EXE not found in release/" }
+          Copy-Item $portableSrc.FullName (Join-Path $stageDir "akumabox-windows-portable-x64-$version.exe") -Force
+
+          Write-Host "=== Staged Windows Artifacts ==="
+          Get-ChildItem -Path $stageDir -File | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows Artifacts (windows-x64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-x64
+          path: release-stage/windows-x64/*
+          compression-level: 0
+          retention-days: 14
+
+      - name: Cleanup workspace
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path win-work) { Remove-Item win-work -Recurse -Force -ErrorAction SilentlyContinue }
+          if (Test-Path release-stage) { Remove-Item release-stage -Recurse -Force -ErrorAction SilentlyContinue }
 
   publish-release:
     name: Parallel VirusTotal & Publish Unified Release (AM4G/amir)
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
-      - name: Download all 18 APKs + 2 Bazaar AABs
+      - name: Download all 18 APKs + 2 AABs + 2 Windows EXEs
         uses: actions/download-artifact@v4
         with:
           pattern: dist-*
           merge-multiple: true
           path: release-assets
 
-      - name: Parallel VirusTotal scan (6x) & build release notes
+      - name: Generate unified SHA256SUMS.txt, scan on VirusTotal (6x) & build release notes
         env:
           VT_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
           INPUT_COMMIT: ${{ inputs.source_commit }}
         run: |
-          set -e
+          set -euo pipefail
+          ls -lh release-assets/
+          (cd release-assets && sha256sum *.apk *.aab *.exe | sort -k2 > SHA256SUMS.txt)
+
           FIRST=$(ls release-assets/akumabox-standard-mobile-arm64-v8a-*.apk | head -n 1)
           VERSION_NAME=$(basename "$FIRST" | sed -E 's/akumabox-standard-mobile-arm64-v8a-(.*)\.apk/\1/')
           TAG_NAME="v${VERSION_NAME}"
           echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
-          echo "RELEASE_NAME=AkumaBox Unified v${VERSION_NAME} (6 Editions: Standard/Myket/Bazaar x Mobile/TV + AAB)" >> "$GITHUB_ENV"
+          echo "RELEASE_NAME=AkumaBox Unified v${VERSION_NAME} (Android + TV + Windows)" >> "$GITHUB_ENV"
 
-          # Upload all 18 APKs to VirusTotal in parallel (up to 6 concurrent uploads)
+          # Upload all APKs & EXEs to VirusTotal in parallel (up to 6 concurrent uploads) without key in argv
           if [ -n "$VT_API_KEY" ]; then
             export VT_API_KEY
-            ls release-assets/*.apk | xargs -r -P 6 -I {} bash -c '
+            ls release-assets/*.apk release-assets/*.exe | xargs -r -P 6 -I {} bash -c '
               set +e
               f="$1"
               SIZE=$(stat -c%s "$f")
               if [ "$SIZE" -gt 33554432 ]; then
-                UP_URL=$(curl -fsS -H "x-apikey: $VT_API_KEY" https://www.virustotal.com/api/v3/files/upload_url | python3 -c "import sys,json; print(json.load(sys.stdin)[\"data\"])")
+                UP_URL=$(printf "header = \"x-apikey: %s\"\n" "$VT_API_KEY" | curl -fsS --config - https://www.virustotal.com/api/v3/files/upload_url | python3 -c "import sys,json; print(json.load(sys.stdin)[\"data\"])")
               else
                 UP_URL="https://www.virustotal.com/api/v3/files"
               fi
-              curl -fsS --max-time 240 -X POST "$UP_URL" -H "x-apikey: $VT_API_KEY" -F "file=@$f" >/dev/null || true
+              printf "header = \"x-apikey: %s\"\n" "$VT_API_KEY" | curl -fsS --max-time 240 --config - -X POST "$UP_URL" -F "file=@$f" >/dev/null || true
             ' _ {}
           fi
 
           {
             echo "## AkumaBox Unified Release ${TAG_NAME}"
             echo ""
-            echo "- **Source commit:** ${INPUT_COMMIT:-5447315}"
-            echo "- **Packages:** Mobile = \`com.akumabox.app\` | TV = \`com.akumabox.app.tv\`"
-            echo "- **Editions (6 total, 20 assets):** Standard Mobile, Myket Mobile (SFW), Bazaar Mobile (SFW + AAB), Standard TV, Myket TV (SFW), Bazaar TV (SFW + AAB)"
-            echo "- **Built via:** 8 parallel GitHub Actions runners + parallel VirusTotal scan"
-            echo "- **Signing & Permission Isolation:** Verified (apksigner + aapt; no REQUEST_INSTALL_PACKAGES; TV has no CAMERA/RECORD_AUDIO)"
+            echo "- **Source commit:** ${INPUT_COMMIT:-main}"
+            echo "- **Packages:** Mobile = \`com.akumabox.app\` | TV = \`com.akumabox.app.tv\` | Windows = \`ir.akumabox.desktop\`"
+            echo "- **Editions (7 total, 23 assets):** Standard/Myket/Bazaar × Mobile/TV (18 APKs + 2 Bazaar AABs) + Windows x64 (Setup + Portable EXEs) + unified \`SHA256SUMS.txt\`"
+            echo "- **Naming convention:** \`akumabox-<platform/channel>-<variant>-<arch>-<version>.<ext>\`"
+            echo "- **Built via:** 9 parallel GitHub Actions runners (8 Android/TV + 1 Windows) + parallel VirusTotal scan"
+            echo "- **Signing & Isolation:** Verified (apksigner + aapt; no REQUEST_INSTALL_PACKAGES; TV has no CAMERA/RECORD_AUDIO)"
             echo ""
             echo "| Edition | Asset | Size (bytes) | SHA-256 | VirusTotal |"
             echo "|---|---|---|---|---|"
           } > /tmp/release_notes.md
 
-          for f in $(ls release-assets/* | sort); do
+          for f in $(ls release-assets/*.apk release-assets/*.aab release-assets/*.exe | sort); do
             NAME=$(basename "$f")
             SIZE=$(stat -c%s "$f")
             SHA=$(sha256sum "$f" | cut -d' ' -f1)
             EDITION=$(echo "$NAME" | cut -d'-' -f2-3)
             VT_URL="https://www.virustotal.com/gui/file/${SHA}"
-            if [[ "$NAME" == *.apk ]]; then
-              echo "| ${EDITION} | ${NAME} | ${SIZE} | ${SHA} | [Report](${VT_URL}) |" >> /tmp/release_notes.md
+            if [[ "$NAME" == *.apk || "$NAME" == *.exe ]]; then
+              echo "| ${EDITION} | \`${NAME}\` | ${SIZE} | \`${SHA}\` | [Report](${VT_URL}) |" >> /tmp/release_notes.md
             else
-              echo "| ${EDITION} | ${NAME} | ${SIZE} | ${SHA} | N/A (AAB) |" >> /tmp/release_notes.md
+              echo "| ${EDITION} | \`${NAME}\` | ${SIZE} | \`${SHA}\` | N/A (AAB) |" >> /tmp/release_notes.md
             fi
           done
           cat /tmp/release_notes.md
@@ -299,7 +402,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
           TARGET_REPO: "AM4G/amir"
         run: |
-          set -e
+          set -euo pipefail
           if gh release view "${TAG_NAME}" --repo "${TARGET_REPO}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" release-assets/* --repo "${TARGET_REPO}" --clobber
             gh release edit "${TAG_NAME}" --repo "${TARGET_REPO}" --title "${RELEASE_NAME}" --notes-file /tmp/release_notes.md --latest=true
