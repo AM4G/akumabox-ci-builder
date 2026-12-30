@@ -77,6 +77,24 @@ jobs:
           npx electron-builder --win --x64 --publish never
           if ($LASTEXITCODE -ne 0) { throw "electron-builder failed" }
 
+          # Replace classic gray NSIS setup UI with native frameless BlueStacks-style dark installer
+          $payloadZip = Join-Path $env:TEMP 'akumabox-payload.zip'
+          if (Test-Path $payloadZip) { Remove-Item $payloadZip -Force }
+          Compress-Archive -Path 'release\win-unpacked\*' -DestinationPath $payloadZip -CompressionLevel Optimal
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $setupOut = "release\AkumaBox-Setup-$version-x64.exe"
+          if (Test-Path $setupOut) { Remove-Item $setupOut -Force }
+          & $csc /target:winexe /optimize+ /platform:x64 /win32icon:build\icon.ico `
+            /out:$setupOut `
+            /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
+            /resource:installer\hero.png,hero.png `
+            /resource:build\icon.png,icon.png `
+            /resource:build\icon.ico,icon.ico `
+            /resource:$payloadZip,payload.zip `
+            installer\AkumaBoxSetup.cs
+          if ($LASTEXITCODE -ne 0) { throw "Custom frameless installer compilation failed" }
+          Remove-Item $payloadZip -Force -ErrorAction SilentlyContinue
+
           $exes = @(Get-ChildItem -Path release -Filter '*.exe' -File)
           if ($exes.Count -eq 0) { throw "No release/*.exe produced" }
           $sums = $exes | Sort-Object Name | ForEach-Object {
