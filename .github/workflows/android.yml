@@ -210,6 +210,14 @@ jobs:
                 ! echo "$PERMS" | grep -q "android.permission.RECORD_AUDIO"
               fi
             done
+
+            # Verify 16 KB ELF LOAD alignment on arm64-v8a libakuma_core.so (API 35+ requirement)
+            CORE_SO=$(find app/build/intermediates/stripped_native_libs -path "*/${{ matrix.variant }}Release/*" -path "*/arm64-v8a/libakuma_core.so" | head -n 1 || true)
+            if [ -n "$CORE_SO" ]; then
+              echo "=== 16 KB ELF Check: $CORE_SO ==="
+              readelf -lW "$CORE_SO" | grep "LOAD" | tee /tmp/load_align.txt
+              grep -q "0x4000" /tmp/load_align.txt
+            fi
           fi
 
       - name: Upload Signed Artifacts (${{ matrix.job_label }})
@@ -287,6 +295,7 @@ jobs:
           if (Test-Path $setupOut) { Remove-Item $setupOut -Force }
           $resPayload = "/resource:$payloadZip,payload.zip"
           & $csc /target:winexe /optimize+ /platform:x64 "/win32icon:build\icon.ico" `
+            "/win32manifest:installer\app.manifest" `
             "/out:$setupOut" `
             /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
             "/resource:installer\slides\slide1.png,slide1.png" `
