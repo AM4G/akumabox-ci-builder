@@ -8,7 +8,7 @@ on:
       source_commit:
         description: "Source commit SHA label for release notes"
         required: false
-        default: "6bcc192"
+        default: "82f73aa"
         type: string
 
 concurrency:
@@ -139,6 +139,7 @@ jobs:
             PERMS=$("$AAPT" dump permissions "$apk" 2>/dev/null || true)
             BADGING=$("$AAPT" dump badging "$apk" 2>/dev/null || true)
             echo "=== Strict isolation check: $(basename "$apk") ==="
+            ! echo "$PERMS" | grep -q "REQUEST_INSTALL_PACKAGES"
             if [ "${{ matrix.flavor }}" = "standard" ]; then
               ! echo "$PERMS" | grep -q "ir.mservices.market.BILLING"
               ! echo "$PERMS" | grep -q "PAY_THROUGH_BAZAAR"
@@ -198,7 +199,7 @@ jobs:
           {
             echo "## AkumaBox Unified Release ${TAG_NAME}"
             echo ""
-            echo "- **Source commit:** ${INPUT_COMMIT:-6bcc192}"
+            echo "- **Source commit:** ${INPUT_COMMIT:-82f73aa}"
             echo "- **Editions:** Standard (Mobile/Tablet) | Myket (SFW) | Cafe Bazaar (SFW + Poolakey + AAB) | Android TV (TV-Only)"
             echo "- **Signing & Isolation:** Verified (apksigner + aapt)"
             echo ""
