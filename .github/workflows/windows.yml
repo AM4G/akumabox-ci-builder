@@ -19,33 +19,23 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - name: Checkout encrypted builder repository
+      - name: Checkout private source repository (AM4G/amir)
         uses: actions/checkout@v4
+        with:
+          repository: AM4G/amir
+          ref: main
+          token: ${{ secrets.GH_RELEASE_TOKEN }}
+          path: src-repo
+          fetch-depth: 1
+          persist-credentials: false
 
-      - name: Verify & decrypt encrypted Windows source archive
+      - name: Prepare Windows workspace
         shell: pwsh
-        env:
-          WIN_REPO_ENC_KEY: ${{ secrets.WIN_REPO_ENC_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $expected = (Get-Content win-source.sha256 -Raw).Trim().Split(' ')[0].ToLowerInvariant()
-          $actual = (Get-FileHash win-source.tar.gz.enc -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) {
-            throw "SHA-256 mismatch: expected $expected, got $actual"
-          }
-          $keyFile = Join-Path $env:TEMP '.akm_win_key'
-          $tarFile = Join-Path $env:TEMP '.akm_win_src.tar.gz'
-          try {
-            [System.IO.File]::WriteAllText($keyFile, $env:WIN_REPO_ENC_KEY)
-            & "C:\Program Files\Git\usr\bin\openssl.exe" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in win-source.tar.gz.enc -out $tarFile -pass "file:$keyFile"
-            if ($LASTEXITCODE -ne 0) { throw "openssl decrypt failed" }
-            if (Test-Path win-work) { Remove-Item win-work -Recurse -Force }
-            New-Item -ItemType Directory -Path win-work | Out-Null
-            tar -xzf $tarFile -C win-work
-            if ($LASTEXITCODE -ne 0) { throw "tar extract failed" }
-          } finally {
-            Remove-Item $keyFile,$tarFile -Force -ErrorAction SilentlyContinue
-          }
+          if (Test-Path win-work) { Remove-Item win-work -Recurse -Force }
+          Move-Item -Path src-repo\windows -Destination win-work
+          Remove-Item src-repo -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
