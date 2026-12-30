@@ -3,6 +3,9 @@ name: Unified 6-Flavor CI & Release (8 Parallel Runners + Parallel VT)
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "win-source.*"
+      - ".github/workflows/windows.yml"
   workflow_dispatch:
     inputs:
       source_commit:
