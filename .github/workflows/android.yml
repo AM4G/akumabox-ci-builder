@@ -205,7 +205,7 @@ jobs:
               fi
 
               if [ "${{ matrix.form }}" = "tv" ]; then
-                echo "$BADGING" | grep -q "uses-feature: name='android.software.leanback'"
+                echo "$BADGING" | grep -qE "uses-feature(-not-required)?: name='android.software.leanback'"
                 ! echo "$PERMS" | grep -q "android.permission.CAMERA"
                 ! echo "$PERMS" | grep -q "android.permission.RECORD_AUDIO"
               fi
